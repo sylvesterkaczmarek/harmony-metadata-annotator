@@ -9,10 +9,12 @@ import xarray as xr
 from varinfo import VarInfoFromNetCDF4
 
 from metadata_annotator.exceptions import (
+    AmbiguousDimensionVariables,
     InvalidDimensionAttribute,
     InvalidDimensionsConfiguration,
     InvalidGridMappingReference,
     InvalidSubsetIndexShape,
+    IrregularCoordinateSpacing,
     MissingDimensionAttribute,
     MissingDimensionVariable,
     MissingStartIndexConfiguration,
@@ -64,10 +66,11 @@ def amend_in_file_metadata(
     """Update metadata attributes according to known rules.
 
     First, identify the variables or groups needing to be updated, or variables
-    that need to be created. Then, delete any variables that are configured to be
+    that need to be created. Then, delete any variables or groups configured to be
     excluded. Next create any missing, attribute only, variables. Update the metadata
     attributes of all variables listed in overrides, or removing any attributes with an
-    overriding value of None. Lastly, update the `history` global attribute.
+    overriding value of None. Shift configured coordinates from pixel corners to cell
+    centers. Lastly, update the `history` global attribute.
 
     When opening the file as a DataTree, attempts to decode times, coordinates
     and other CF-Convention metadata are disabled, to allow updates to be made
@@ -78,9 +81,10 @@ def amend_in_file_metadata(
     items_to_update, variables_to_create = get_matching_groups_and_variables(
         granule_varinfo,
     )
-    variables_to_delete = granule_varinfo.get_excluded_science_variables()
+    items_to_delete = get_excluded_items(granule_varinfo)
     with xr.open_datatree(
         input_file_name,
+        chunks={},
         decode_times=False,
         decode_timedelta=False,
         decode_coords=False,
@@ -89,16 +93,22 @@ def amend_in_file_metadata(
         mask_and_scale=False,
         engine='h5netcdf',
     ) as datatree:
-        # Delete the excluded variables from the datatree and remove them from
-        # the set of items to update
-        for variable in variables_to_delete:
-            if variable in items_to_update:
-                items_to_update.remove(variable)
-            delete_variable(datatree, variable)
+        # Delete the excluded variables and groups from the datatree, and remove
+        # them, with anything inside an excluded group, from the items to update.
+        for item_path in items_to_delete:
+            items_to_update -= {
+                item
+                for item in items_to_update
+                if item == item_path or item.startswith(f'{item_path}/')
+            }
+            delete_item(datatree, item_path)
 
         # Update all pre-existing variables or groups with metadata overrides including
         # dimension renaming where applicable.
         update_group_and_variable_attributes(datatree, items_to_update, granule_varinfo)
+
+        # Shift configured coordinates from pixel corners to cell centers.
+        shift_to_cell_centers(datatree, items_to_update, granule_varinfo)
 
         if variables_to_create:
             # Find candidate variables that might be in our configuration for creation,
@@ -115,17 +125,16 @@ def amend_in_file_metadata(
             )
             for variable_path in referenced_variables_to_create:
                 create_new_variable(datatree, variable_path, granule_varinfo)
-            if is_dimension_renaming_required(granule_varinfo, items_to_update):
-                update_dimension_variables(
-                    datatree, items_to_update, variables_to_create, granule_varinfo
-                )
 
+        # Dimension renaming applies whether or not new variables are created.
+        if is_dimension_renaming_required(granule_varinfo, items_to_update):
+            update_dimension_variables(
+                datatree, items_to_update, variables_to_create, granule_varinfo
+            )
         update_history_metadata(input_file_name, datatree)
 
-        # Future improvement: It is memory intensive to try and write out the
-        # whole `xarray.DataTree` in one operation. Making this write variables
-        # and group separately reduces the memory usage, but makes the
-        # operation slower. (See Harmony SMAP L2 Gridder implementation)
+        # Variables are dask-backed (see `chunks={}` above), and the write
+        # streams each variable chunk by chunk.
         datatree.to_netcdf(output_file_name, engine='h5netcdf')
 
 
@@ -253,8 +262,58 @@ def update_group_and_variable_attributes(
         )
 
 
+def shift_to_cell_centers(
+    datatree: xr.DataTree,
+    items_to_update: set[str],
+    granule_varinfo: VarInfoFromNetCDF4,
+) -> None:
+    """Shift configured coordinates from the upper-left pixel corner to the center.
+
+    Applies to variables configured with `_*shift_to_cell_centers`. The values are
+    assumed to represent the upper-left corner of the cell. The pixel size
+    is inferred from the coordinate spacing, and each value moves by half a pixel.
+    Also, a CF bounds variable is added which holds the edges of each cell. A coordinate
+    with fewer than two values, or with a step that differs from the first by more than
+    1% of a pixel, raises IrregularCoordinateSpacing.
+
+    """
+    for variable_path in items_to_update:
+        overrides = granule_varinfo.cf_config.get_metadata_overrides(variable_path)
+        if str(overrides.get('_*shift_to_cell_centers', '')).lower() != 'true':
+            continue
+
+        coordinate = datatree[variable_path]
+        values = coordinate.values
+        steps = np.diff(values)
+        if steps.size == 0 or not np.allclose(
+            steps, steps[0], rtol=0.0, atol=0.01 * abs(steps[0])
+        ):
+            raise IrregularCoordinateSpacing(variable_path)
+
+        pixel_size = (values[-1] - values[0]) / (values.size - 1)
+        datatree[variable_path] = coordinate.copy(
+            data=(values + pixel_size / 2).astype(values.dtype)
+        ).assign_attrs(bounds=f'{coordinate.name}_bnds')
+
+        # The stored corners are the cell edges, so adjacent cells share them exactly.
+        edges = np.append(values, values[-1] + pixel_size).astype(values.dtype)
+        bounds = xr.DataArray(
+            np.stack([edges[:-1], edges[1:]], axis=1), dims=(coordinate.dims[0], 'nv')
+        )
+        datatree[f'{variable_path}_bnds'] = bounds
+
+
 def update_dimension_names(datatree: xr.DataTree, variable_to_update: str) -> None:
-    """Update the dimension names."""
+    """Update the dimension names.
+
+    The `dimensions` attribute lists one new name per dimension. For each
+    dimension, one of the following will happen:
+
+    - If the new dimension name is an existing 1-D variable in the same group,
+    the dimension is swapped for that variable and the variable becomes a coordinate
+    of all variables in the group that share the dimension.
+    - Otherwise, the dimension is renamed only on `variable_to_update`.
+    """
     data_array = datatree[variable_to_update]
     rename_dim_list = data_array.attrs.get('dimensions', '').split()
 
@@ -265,11 +324,57 @@ def update_dimension_names(datatree: xr.DataTree, variable_to_update: str) -> No
                 variable_to_update, len(rename_dim_list), len(data_array.dims)
             )
 
-        # Rename from source data dimension names to VarInfo dimension names
-        # and limit to the number of dimensions given in rename list.
-        source_dims = data_array.dims[: len(rename_dim_list)]
-        rename_dict = dict(zip(source_dims, rename_dim_list))
-        datatree[variable_to_update] = data_array.rename(rename_dict)
+        rename_dict = {
+            source_dim: new_dim
+            for source_dim, new_dim in zip(data_array.dims, rename_dim_list)
+            if source_dim != new_dim
+        }
+
+        group_path, _ = os.path.split(variable_to_update)
+        group_dataset = datatree[group_path].dataset
+        check_dimension_variables_distinct(group_dataset, group_path)
+        swap_dict = {
+            source_dim: new_dim
+            for source_dim, new_dim in rename_dict.items()
+            if new_dim in group_dataset.variables
+            and group_dataset[new_dim].dims == (source_dim,)
+        }
+
+        if swap_dict:
+            datatree[group_path].dataset = group_dataset.swap_dims(swap_dict)
+
+        remaining_rename_dict = {
+            source_dim: new_dim
+            for source_dim, new_dim in rename_dict.items()
+            if source_dim not in swap_dict
+        }
+
+        if remaining_rename_dict:
+            data_array = datatree[variable_to_update]
+            datatree[variable_to_update] = data_array.rename(remaining_rename_dict)
+
+
+def check_dimension_variables_distinct(
+    group_dataset: xr.Dataset, group_path: str
+) -> None:
+    """Raise when two requested dimension variables lie on the same dimension.
+
+    A granule without dimension scales has one anonymous dimension per distinct
+    length in a group. On a square grid the existing one-dimensional
+    coordinate variables share a dimension and cannot be told apart when dimensions
+    are swapped for them.
+
+    """
+    for variable in group_dataset.variables.values():
+        variables_by_dimension = {}
+        for new_dim in variable.attrs.get('dimensions', '').split():
+            if new_dim in group_dataset.variables and group_dataset[new_dim].ndim == 1:
+                dimension = group_dataset[new_dim].dims[0]
+                first = variables_by_dimension.setdefault(dimension, new_dim)
+                if first != new_dim:
+                    raise AmbiguousDimensionVariables(
+                        group_path, first, new_dim, dimension
+                    )
 
 
 def create_new_variable(
@@ -570,8 +675,28 @@ def get_referenced_variables(
     return referenced_variables
 
 
-def delete_variable(datatree, full_variable_path: str) -> None:
-    """Delete a variable from the DataTree."""
-    parent_group, variable_name = full_variable_path.rsplit('/', 1)
+def delete_item(datatree: xr.DataTree, item_path: str) -> None:
+    """Delete a variable, or a group with everything in it, from the DataTree."""
+    parent_group, item_name = item_path.rsplit('/', 1)
     node = datatree[parent_group] if parent_group else datatree
-    del node[variable_name]
+    del node[item_name]
+
+
+def get_excluded_items(granule_varinfo: VarInfoFromNetCDF4) -> list[str]:
+    """Return the paths of variables and groups matching the exclusion patterns.
+
+    Longer paths come first, so anything inside a group is deleted before the
+    group itself. The root group is not returned.
+
+    """
+    excluded_groups = {
+        group
+        for group in granule_varinfo.groups
+        # is_excluded_science_variable() matches any path, including group paths
+        if group != '/' and granule_varinfo.is_excluded_science_variable(group)
+    }
+    return sorted(
+        granule_varinfo.get_excluded_science_variables() | excluded_groups,
+        key=len,
+        reverse=True,
+    )

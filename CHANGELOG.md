@@ -11,6 +11,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Treat an empty `history_json` array as having no source URL when appending annotation history, instead of failing with `IndexError`.
 
+## [v1.11.0] - 2026-12-09
+
+### Changed
+
+- Extends the shift of `XDim` and `YDim` to cell centers (DAS-2563) to 25 more collections:
+  - MODIS v7: MYD10A1, MOD10A1F, MOD10C1, MYD10C1, MOD29E1D, MYD29E1D, MYD29P1D and MOD29P1N.
+  - VIIRS: VNP10A1, VJ110A1, VJ210A1, VNP10A1F, VJ210A1F, VNP10C1, VJ110C1, VJ210C1, VNP29P1D,
+    VJ129P1D, VJ229P1D, VNP30P1D, VJ130P1D, VJ230P1D, VNP30P1N, VJ130P1N and VJ230P1N.
+
+## [v1.10.0] - 2026-11-19
+
+### Added
+
+- Changes `XDim` and `YDim` coordinate variables from upper-left corners to cell centers by shifting them half a pixel, and adds CF bounds variables (`XDim_bnds` and `YDim_bnds`) that hold the pixel edges. This applies only to selected HDF-EOS5 collections whose `XDim` and `YDim` are tagged with `_*shift_to_cell_centers` in the config file.
+- Adds support for HDF group exclusion.
+- Adds new exclusions that delete the legacy `HDFEOS INFORMATION` group.
+- The overrides only target MOD10A1, MOD29P1D, MYD10A1F, MYD29P1N and VJ110A1F collections.
+
+## [v1.9.0] - 2026-11-11
+
+### Added
+
+- Adds overrides for the VIIRS D1F collections (VNP10D1F, VJ110D1F, VJ210D1F) that lack dimension scales.
+  The existing `lat` and `lon` variables become dimensions and coordinates variables.
+
+### Changed
+
+- Dimension renaming runs whenever a `dimensions` override applies and a new dim name that matches an existing
+  1-D variable in the same group swaps the dimension for that variable.
+- The input granule is opened with chunked variables using dask, so the granule is written back chunk by chunk.
+- `dask` added to `requirements.txt`.
+
 ## [v1.8.1] - 2026-09-23
 
 ### Changed
@@ -162,6 +194,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for a variable as specified via an `earthdata-varinfo` configuration file.
 - Initial repository setup with utility scripts and Dockerfiles.
 
+[v1.11.0]: https://github.com/nasa/harmony-metadata-annotator/releases/tag/1.11.0
+[v1.10.0]: https://github.com/nasa/harmony-metadata-annotator/releases/tag/1.10.0
+[v1.9.0]: https://github.com/nasa/harmony-metadata-annotator/releases/tag/1.9.0
 [v1.8.1]: https://github.com/nasa/harmony-metadata-annotator/releases/tag/1.8.1
 [v1.8.0]: https://github.com/nasa/harmony-metadata-annotator/releases/tag/1.8.0
 [v1.7.1]: https://github.com/nasa/harmony-metadata-annotator/releases/tag/1.7.1
